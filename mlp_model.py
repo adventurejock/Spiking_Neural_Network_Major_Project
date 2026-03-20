@@ -1,39 +1,37 @@
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from codecarbon import EmissionsTracker
-import time
 from fvcore.nn import FlopCountAnalysis
+import time
 
-# Define MLP
+MAC_ENERGY = 4.6e-12  # Joules
+
 class MLP(nn.Module):
     def __init__(self):
-        super(MLP, self).__init__()
-        self.fc1 = nn.Linear(28*28, 256)
-        self.fc2 = nn.Linear(256, 128)
-        self.fc3 = nn.Linear(128, 10)
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(28*28, 512),
+            nn.ReLU(),
+            nn.Linear(512, 256),
+            nn.ReLU(),
+            nn.Linear(256, 10)
+        )
 
     def forward(self, x):
-        x = x.view(-1, 28*28)
-        x = torch.relu(self.fc1(x))
-        x = torch.relu(self.fc2(x))
-        x = self.fc3(x)
-        return x
+        return self.net(x)
 
 def build_mlp():
     return MLP()
 
-def train_model(model, train_loader, test_loader, epochs=10, lr=0.001):
+def train_model(model, train_loader, test_loader, epochs=15, lr=0.001):
     criterion = nn.CrossEntropyLoss()
     optimizer = optim.Adam(model.parameters(), lr=lr)
 
-    tracker = EmissionsTracker()
-    tracker.start()
     start_time = time.time()
 
     for epoch in range(epochs):
         model.train()
-        total_loss = 0
         correct, total = 0, 0
         for images, labels in train_loader:
             optimizer.zero_grad()
@@ -42,13 +40,11 @@ def train_model(model, train_loader, test_loader, epochs=10, lr=0.001):
             loss.backward()
             optimizer.step()
 
-            total_loss += loss.item()
             _, predicted = torch.max(outputs, 1)
             total += labels.size(0)
             correct += (predicted == labels).sum().item()
 
-        acc = 100 * correct / total
-        print(f"[MLP] Epoch {epoch+1}/{epochs} | Loss: {total_loss:.4f} | Accuracy: {acc:.2f}%")
+        print(f"[MLP] Epoch {epoch+1} Accuracy: {100*correct/total:.2f}%")
 
     # Test
     model.eval()
@@ -59,18 +55,15 @@ def train_model(model, train_loader, test_loader, epochs=10, lr=0.001):
             _, predicted = torch.max(outputs, 1)
             total += labels.size(0)
             correct += (predicted == labels).sum().item()
+
     final_acc = 100 * correct / total
 
-    end_time = time.time()
-    emissions = tracker.stop()
-
-    # FLOPs (single inference)
-    dummy_input = torch.randn(1, 1, 28, 28)
-    flops = FlopCountAnalysis(model, dummy_input).total()
+    dummy_input = torch.randn(1,1,28,28)
+    macs = FlopCountAnalysis(model, dummy_input).total()
+    energy = macs * MAC_ENERGY
 
     return {
         "accuracy": final_acc,
-        "training_time": end_time - start_time,
-        "flops": flops,
-        "energy_kWh": emissions
+        "macs": macs,
+        "energy_joules": energy
     }

@@ -2,89 +2,95 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 import snntorch as snn
-import snntorch.functional as SF
 from snntorch import surrogate
-from codecarbon import EmissionsTracker
-import time
-from fvcore.nn import FlopCountAnalysis
 
-# --------- Surrogate Gradient ---------
-spike_grad = surrogate.fast_sigmoid(slope=25)  # smooth approx for backprop
+ACC_ENERGY = 0.9e-12  # Joules per accumulate (Horowitz model)
+spike_grad = surrogate.fast_sigmoid(slope=25)
 
-# --------- SNN Model ---------
+
 class SNN(nn.Module):
-    def __init__(self):
-        super(SNN, self).__init__()
-        self.fc1 = nn.Linear(28*28, 100)
+    def __init__(self, T=16):
+        super().__init__()
+        self.T = T
+
+        self.fc1 = nn.Linear(28*28, 256)
         self.lif1 = snn.Leaky(beta=0.9, spike_grad=spike_grad)
-        self.fc2 = nn.Linear(100, 10)
+
+        self.fc2 = nn.Linear(256, 10)
         self.lif2 = snn.Leaky(beta=0.9, spike_grad=spike_grad)
 
     def forward(self, x):
-        x = x.view(-1, 28*28)           # Flatten input
-        spk1, _ = self.lif1(self.fc1(x))  # first layer
-        spk2, mem2 = self.lif2(self.fc2(spk1))  # second layer
-        # mem2 = mem2.detach()
-        return mem2                     # use membrane potential for classification
+        batch_size = x.size(0)
+        x = x.view(batch_size, -1)
 
-# --------- Build Model ---------
-def build_snn():
-    return SNN()
+        # Compatible with older snnTorch
+        mem1 = self.lif1.init_leaky()
+        mem2 = self.lif2.init_leaky()
 
-# --------- Train Function ---------
-def train_model(model, train_loader, test_loader, epochs=10, lr=0.001):
-    criterion = nn.CrossEntropyLoss()   # Surrogate gradient compatible cross-entropy
+        spk_out = []
+        total_spikes = 0
+
+        for _ in range(self.T):
+            cur1 = self.fc1(x)
+            spk1, mem1 = self.lif1(cur1, mem1)
+
+            cur2 = self.fc2(spk1)
+            spk2, mem2 = self.lif2(cur2, mem2)
+
+            total_spikes += spk2.sum()
+            spk_out.append(spk2)
+
+        spk_out = torch.stack(spk_out)      # [T, B, 10]
+        out = spk_out.mean(0)               # rate decoding
+
+        return out, total_spikes
+
+
+def build_snn(T=16):
+    return SNN(T)
+
+
+def train_model(model, train_loader, test_loader, epochs=30, lr=0.001):
+    criterion = nn.CrossEntropyLoss()
     optimizer = optim.Adam(model.parameters(), lr=lr)
-
-    # Energy tracking
-    tracker = EmissionsTracker()
-    tracker.start()
-    start_time = time.time()
 
     for epoch in range(epochs):
         model.train()
-        total_loss, correct, total = 0, 0, 0
+        correct, total = 0, 0
 
         for images, labels in train_loader:
             optimizer.zero_grad()
-
-            model.lif1.reset_mem()  # reset state variables
-            model.lif2.reset_mem()
-
-            outputs = model(images)      # forward pass
+            outputs, _ = model(images)
             loss = criterion(outputs, labels)
-            loss.backward()              # surrogate gradient handles differentiability
+            loss.backward()
             optimizer.step()
 
-            total_loss += loss.item()
             _, predicted = torch.max(outputs, 1)
             total += labels.size(0)
             correct += (predicted == labels).sum().item()
 
-        acc = 100 * correct / total
-        print(f"[SNN] Epoch {epoch+1}/{epochs} | Loss: {total_loss:.4f} | Accuracy: {acc:.2f}%")
+        print(f"[SNN] Epoch {epoch+1}/{epochs} | Accuracy: {100*correct/total:.2f}%")
 
-    # --------- Test Accuracy ---------
+    # ---------- TEST ----------
     model.eval()
     correct, total = 0, 0
+    total_spikes = 0
+
     with torch.no_grad():
         for images, labels in test_loader:
-            outputs = model(images)
+            outputs, spikes = model(images)
+            total_spikes += spikes.item()
             _, predicted = torch.max(outputs, 1)
             total += labels.size(0)
             correct += (predicted == labels).sum().item()
+
     final_acc = 100 * correct / total
+    energy = total_spikes * ACC_ENERGY
 
-    end_time = time.time()
-    emissions = tracker.stop()  # returns float in kWh
-
-    # Compute FLOPs for one dummy input
-    dummy_input = torch.randn(1, 1, 28, 28)
-    flops = FlopCountAnalysis(model, dummy_input).total()
+    print(f"\nFinal SNN Test Accuracy: {final_acc:.2f}%")
 
     return {
         "accuracy": final_acc,
-        "training_time": end_time - start_time,
-        "flops": flops,
-        "energy_kWh": emissions
+        "total_spikes": total_spikes,
+        "energy_joules": energy
     }
