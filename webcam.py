@@ -49,12 +49,12 @@ transform = transforms.Compose([
 ])
 
 # ---------- Prediction smoothing buffers ----------
-mlp_buffer = deque(maxlen=5)
-cnn_buffer = deque(maxlen=5)
-fc_snn_poisson_buffer = deque(maxlen=5)
-fc_snn_latency_buffer = deque(maxlen=5)
-conv_snn_poisson_buffer = deque(maxlen=5)
-conv_snn_latency_buffer = deque(maxlen=5)
+mlp_buffer = deque(maxlen=10)
+cnn_buffer = deque(maxlen=10)
+fc_snn_poisson_buffer = deque(maxlen=10)
+fc_snn_latency_buffer = deque(maxlen=10)
+conv_snn_poisson_buffer = deque(maxlen=10)
+conv_snn_latency_buffer = deque(maxlen=10)
 
 def smooth_prediction(buffer, new_pred):
     buffer.append(new_pred)
@@ -75,7 +75,7 @@ def preprocess(gray):
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
     # Step 2: threshold (VERY IMPORTANT)
-    _, thresh = cv2.threshold(blur, 100, 255, cv2.THRESH_BINARY_INV)
+    _, thresh = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
 
     # Step 3: remove noise
     kernel = np.ones((3, 3), np.uint8)
@@ -135,8 +135,22 @@ while True:
     if not ret:
         break
 
-    gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
-    digit=preprocess(gray)
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+# -------- ROI BOX --------
+    h, w = gray.shape
+
+    x1, y1 = w//4, h//4
+    x2, y2 = 3*w//4, 3*h//4
+
+    # Draw rectangle for user
+    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+
+    # Crop ROI
+    roi = gray[y1:y2, x1:x2]
+
+    # Pass ONLY ROI to model
+    digit = preprocess(roi)
 
     current_time=time.time()
 
@@ -266,7 +280,8 @@ while True:
         print(tabulate(results,headers=["Model","Prediction","Confidence","Operations","Time","Energy"]))
 
         # Show raw webcam
-        cv2.imshow("Webcam (Raw)", gray)
+        cv2.imshow("Webcam (ROI Box)", frame)
+        cv2.imshow("ROI (Input)", roi)
 
         # Show processed MNIST-like digit
         cv2.imshow("Processed Digit (28x28)", digit)
