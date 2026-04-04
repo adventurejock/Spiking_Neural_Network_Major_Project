@@ -3,7 +3,8 @@ import torch
 import torchvision.transforms as transforms
 from mlp_model import build_mlp
 from cnn_model import build_cnn
-from snn_model import build_snn
+from fc_snn_model import build_snn
+from conv_snn_model import build_conv_snn
 from fvcore.nn import FlopCountAnalysis
 from tabulate import tabulate
 from PIL import Image
@@ -24,9 +25,21 @@ cnn = build_cnn()
 cnn.load_state_dict(torch.load("cnn.pth"))
 cnn.eval()
 
-snn = build_snn()
-snn.load_state_dict(torch.load("snn.pth"))
-snn.eval()
+snn_poisson = build_snn(encoding="poisson")
+snn_poisson.load_state_dict(torch.load("fc_snn_poisson.pth"))
+snn_poisson.eval()
+
+snn_latency = build_snn(encoding="latency")
+snn_latency.load_state_dict(torch.load("fc_snn_latency.pth"))
+snn_latency.eval()
+
+conv_snn_poisson = build_conv_snn(encoding="poisson")
+conv_snn_poisson.load_state_dict(torch.load("conv_snn_poisson.pth"))
+conv_snn_poisson.eval()
+
+conv_snn_latency = build_conv_snn(encoding="latency")
+conv_snn_latency.load_state_dict(torch.load("conv_snn_latency.pth"))
+conv_snn_latency.eval()
 
 # ---------- Transform ----------
 transform = transforms.Compose([
@@ -38,14 +51,17 @@ transform = transforms.Compose([
 # ---------- Prediction smoothing buffers ----------
 mlp_buffer = deque(maxlen=5)
 cnn_buffer = deque(maxlen=5)
-snn_buffer = deque(maxlen=5)
+fc_snn_poisson_buffer = deque(maxlen=5)
+fc_snn_latency_buffer = deque(maxlen=5)
+conv_snn_poisson_buffer = deque(maxlen=5)
+conv_snn_latency_buffer = deque(maxlen=5)
 
 def smooth_prediction(buffer, new_pred):
     buffer.append(new_pred)
     return max(set(buffer), key=buffer.count)
 
 cap = cv2.VideoCapture(0)
-snapshot_interval = 5
+snapshot_interval = 3
 last_snapshot_time = time.time()
 
 os.makedirs("snapshots", exist_ok=True)
@@ -55,65 +71,67 @@ print("\nPress 'q' to quit.")
 # ---------- Improved preprocessing ----------
 def preprocess(gray):
 
-    # strong blur removes noise
-    blur = cv2.GaussianBlur(gray,(7,7),0)
+    # Step 1: blur
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
-    # adaptive threshold
-    thresh = cv2.adaptiveThreshold(
-        blur,255,
-        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY_INV,11,2
+    # Step 2: threshold (VERY IMPORTANT)
+    _, thresh = cv2.threshold(blur, 100, 255, cv2.THRESH_BINARY_INV)
+
+    # Step 3: remove noise
+    kernel = np.ones((3, 3), np.uint8)
+    thresh = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel)
+
+    # Step 4: find digit contour
+    contours, _ = cv2.findContours(
+        thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
     )
 
-    # remove noise
-    kernel = np.ones((3,3),np.uint8)
-    thresh = cv2.morphologyEx(thresh,cv2.MORPH_OPEN,kernel)
-
-    # find digit contour
-    contours,_ = cv2.findContours(
-        thresh,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE
-    )
-
-    if len(contours)==0:
+    if len(contours) == 0:
         return None
 
-    c=max(contours,key=cv2.contourArea)
+    c = max(contours, key=cv2.contourArea)
 
-    if cv2.contourArea(c)<200:
+    if cv2.contourArea(c) < 200:
         return None
 
-    x,y,w,h=cv2.boundingRect(c)
-    digit=thresh[y:y+h,x:x+w]
+    x, y, w, h = cv2.boundingRect(c)
+    digit = thresh[y:y+h, x:x+w]
 
-    # keep aspect ratio
-    if h>w:
-        pad=(h-w)//2
-        digit=cv2.copyMakeBorder(digit,0,0,pad,pad,cv2.BORDER_CONSTANT,value=0)
+    # Step 5: make square
+    if h > w:
+        pad = (h - w) // 2
+        digit = cv2.copyMakeBorder(digit, 0, 0, pad, pad, cv2.BORDER_CONSTANT, value=0)
     else:
-        pad=(w-h)//2
-        digit=cv2.copyMakeBorder(digit,pad,pad,0,0,cv2.BORDER_CONSTANT,value=0)
+        pad = (w - h) // 2
+        digit = cv2.copyMakeBorder(digit, pad, pad, 0, 0, cv2.BORDER_CONSTANT, value=0)
 
-    # resize to MNIST size
-    digit=cv2.resize(digit,(20,20))
+    # Step 6: resize to 20x20
+    digit = cv2.resize(digit, (20, 20))
 
-    # pad to 28x28
-    digit=cv2.copyMakeBorder(digit,4,4,4,4,cv2.BORDER_CONSTANT,value=0)
+    # Step 7: pad to 28x28
+    digit = cv2.copyMakeBorder(digit, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=0)
 
-    # center via center of mass
-    moments=cv2.moments(digit)
-    if moments["m00"]!=0:
-        cx=int(moments["m10"]/moments["m00"])
-        cy=int(moments["m01"]/moments["m00"])
-        shiftx=14-cx
-        shifty=14-cy
-        M=np.float32([[1,0,shiftx],[0,1,shifty]])
-        digit=cv2.warpAffine(digit,M,(28,28))
+    # Step 8: CENTER using center of mass
+    moments = cv2.moments(digit)
+    if moments["m00"] != 0:
+        cx = int(moments["m10"] / moments["m00"])
+        cy = int(moments["m01"] / moments["m00"])
+
+        shiftx = 14 - cx
+        shifty = 14 - cy
+
+        M = np.float32([[1, 0, shiftx], [0, 1, shifty]])
+        digit = cv2.warpAffine(digit, M, (28, 28))
+
+    # Step 9: FIX THICKNESS (CRUCIAL FOR SNN)
+    digit = cv2.dilate(digit, kernel, iterations=2)
+    digit = cv2.erode(digit, kernel, iterations=1)
 
     return digit
 # ---------- Main loop ----------
 while True:
 
-    ret,frame=cap.read()
+    ret,frame=cap.read() 
     if not ret:
         break
 
@@ -123,6 +141,9 @@ while True:
     current_time=time.time()
 
     if digit is not None and current_time-last_snapshot_time>=snapshot_interval:
+        snapshot_name = f"snapshots/snapshot_{int(current_time)}.png"
+        cv2.imwrite(snapshot_name, digit)
+        print(f"Saved processed image: {snapshot_name}")
 
         last_snapshot_time=current_time
 
@@ -159,34 +180,102 @@ while True:
 
         results.append(["CNN",pred,f"{conf.item()*100:.2f}%",f"{flops/1e6:.2f}M",f"{(end-start)*1000:.2f} ms",f"{energy:.2e} J"])
 
-        # ---------- SNN ----------
-        start=time.time()
+        # ---------- FC-SNN (Poisson) ----------
+        start = time.time()
         with torch.no_grad():
-            output=snn(img)
-            if isinstance(output,tuple):
-                spikes=output[1].item()
-                output=output[0]
-            else:
-                spikes=1000
+            output, stats = snn_poisson(img)
 
-            probs=torch.softmax(output,dim=1)
-            conf,pred=torch.max(probs,1)
-            pred=smooth_prediction(snn_buffer,pred.item())
-        end=time.time()
+            probs = torch.softmax(output, dim=1)
+            conf, pred = torch.max(probs, 1)
+            pred = smooth_prediction(fc_snn_poisson_buffer, pred.item())
+        end = time.time()
 
-        energy=spikes*ACC_ENERGY
+        energy = stats["energy_joules"]
 
-        results.append(["SNN",pred,f"{conf.item()*100:.2f}%","Spike-based",f"{(end-start)*1000:.2f} ms",f"{energy:.2e} J"])
+        results.append([
+            "FC-SNN-Poisson",
+            pred,
+            f"{conf.item()*100:.2f}%",
+            "Spike-based",
+            f"{(end-start)*1000:.2f} ms",
+            f"{energy:.2e} J"
+        ])
+
+        # ---------- FC-SNN (Latency) ----------
+        start = time.time()
+        with torch.no_grad():
+            output, stats = snn_latency(img)
+
+            probs = torch.softmax(output, dim=1)
+            conf, pred = torch.max(probs, 1)
+            pred = smooth_prediction(fc_snn_latency_buffer, pred.item())
+        end = time.time()
+
+        energy = stats["energy_joules"]
+
+        results.append([
+            "FC-SNN-Latency",
+            pred,
+            f"{conf.item()*100:.2f}%",
+            "Spike-based",
+            f"{(end-start)*1000:.2f} ms",
+            f"{energy:.2e} J"
+        ])
+        # ---------- Conv-SNN (Poisson) ----------
+        start = time.time()
+        with torch.no_grad():
+            output, stats = conv_snn_poisson(img)
+
+            probs = torch.softmax(output, dim=1)
+            conf, pred = torch.max(probs, 1)
+            pred = smooth_prediction(conv_snn_poisson_buffer, pred.item())
+        end = time.time()
+
+        energy = stats["energy_joules"]
+
+        results.append([
+            "Conv-SNN-Poisson",
+            pred,
+            f"{conf.item()*100:.2f}%",
+            "Spike-based",
+            f"{(end-start)*1000:.2f} ms",
+            f"{energy:.2e} J"
+        ])
+        # ---------- Conv-SNN (Latency) ----------
+        start = time.time()
+        with torch.no_grad():
+            output, stats = conv_snn_latency(img)
+
+            probs = torch.softmax(output, dim=1)
+            conf, pred = torch.max(probs, 1)
+            pred = smooth_prediction(conv_snn_latency_buffer, pred.item())
+        end = time.time()
+
+        energy = stats["energy_joules"]
+
+        results.append([
+            "Conv-SNN-Latency",
+            pred,
+            f"{conf.item()*100:.2f}%",
+            "Spike-based",
+            f"{(end-start)*1000:.2f} ms",
+            f"{energy:.2e} J"
+        ])
 
         print("\n--- Snapshot Prediction ---")
         print(tabulate(results,headers=["Model","Prediction","Confidence","Operations","Time","Energy"]))
 
-        cv2.imshow("Processed Digit",digit)
+        # Show raw webcam
+        cv2.imshow("Webcam (Raw)", gray)
 
-    cv2.imshow("Webcam",gray)
+        # Show processed MNIST-like digit
+        cv2.imshow("Processed Digit (28x28)", digit)
 
-    if cv2.waitKey(1)&0xFF==ord('q'):
-        break
+        big_digit = cv2.resize(digit, (280, 280), interpolation=cv2.INTER_NEAREST)
+        cv2.imshow("Processed Digit (Zoomed)", big_digit)
+
+        if cv2.waitKey(1)&0xFF==ord('q'):
+            break
 
 cap.release()
 cv2.destroyAllWindows()
