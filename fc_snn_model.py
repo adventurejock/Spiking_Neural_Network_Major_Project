@@ -10,7 +10,7 @@ ACC_ENERGY = 0.9e-12  # energy per spike op
 spike_grad = surrogate.fast_sigmoid(slope=25)
 
 
-class FCSNN(nn.Module):
+class FCSNN(nn.Module): 
     def __init__(self, T=16, encoding="poisson"):
         super().__init__()
 

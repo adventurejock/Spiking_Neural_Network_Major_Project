@@ -65,6 +65,7 @@ snapshot_interval = 3
 last_snapshot_time = time.time()
 
 os.makedirs("snapshots", exist_ok=True)
+os.makedirs("dataset_webcam", exist_ok=True)
 
 print("\nPress 'q' to quit.")
 
@@ -158,6 +159,11 @@ while True:
         snapshot_name = f"snapshots/snapshot_{int(current_time)}.png"
         cv2.imwrite(snapshot_name, digit)
         print(f"Saved processed image: {snapshot_name}")
+
+        # Save RAW webcam ROI (for dataset creation)
+        dataset_name = f"dataset_webcam/raw_{int(current_time)}.png"
+        cv2.imwrite(dataset_name, roi)
+        print(f"Saved raw webcam image: {dataset_name}")
 
         last_snapshot_time=current_time
 
